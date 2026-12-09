@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -202,8 +203,17 @@ def get_hisparse_page_layer_configs(
     )
     assert config is not None
     resident_manager = HiSparseResidentManager.config()
+    hisparse_config = vllm_config.attention_config.hisparse_config
+    assert hisparse_config is not None
+    global_hot = hisparse_config.global_hot_pool_rows is not None
+    if global_hot and current_platform.device_type != "npu":
+        raise ValueError("The HiSparse global Hot pool currently requires Ascend")
+    # The scheduler uses the one-page lease to gate the transition to Host-backed
+    # reads. The Ascend backend allocates the global payload separately.
     hot_manager = HiSparseHotManager.config(
-        blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
+        blocks_per_request=1
+        if global_hot
+        else cdiv(config.device_buffer_size, gpu_block_size)
     )
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     for name, spec in source_specs.items():

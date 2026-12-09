@@ -26,6 +26,11 @@ class HiSparseConfig:
     from the active backends.
     """
 
+    global_hot_pool_rows: int | None = Field(default=None, gt=0)
+    """Opt in to a per-device shared Hot pool with this many KV rows.
+    The backend must support global Hot lookup and recycling.
+    """
+
     eager_host_mirror: bool = True
     """Mirror decode-written KV rows to the host pool during the forward so
     page spills complete without moving data. When disabled, decode rows stay
