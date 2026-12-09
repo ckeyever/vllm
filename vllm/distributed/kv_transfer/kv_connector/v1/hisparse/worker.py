@@ -22,6 +22,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
@@ -365,6 +366,25 @@ class HiSparseConnectorWorker:
         self._metrics_calls = 0
         self._metrics_event = torch.Event()
         self._metrics_pending = False
+        self.global_hot_pool = getattr(
+            cache_handles[0].runtime, "global_hot_pool", None
+        )
+        if (
+            self.vllm_config.attention_config.hisparse_config.global_hot_pool_rows
+            is not None
+        ):
+            if self.global_hot_pool is None:
+                raise RuntimeError("HiSparse global Hot workspace was not initialized")
+            host_rows = cache_handles[0].runtime.host_cache.size(0)
+            if any(
+                handle.runtime.global_hot_pool is not self.global_hot_pool
+                or handle.runtime.host_cache.size(0) != host_rows
+                for handle in cache_handles
+            ):
+                raise ValueError(
+                    "HiSparse global Hot requires uniform Host rows and one pool"
+                )
+            self.global_hot_pool.reset()
         self._init_dma()
         if self.is_host_writer:
             for layer_index, handle in enumerate(cache_handles):
@@ -551,7 +571,12 @@ class HiSparseConnectorWorker:
         """Invalidate recycled host slots in this worker's leader runtimes."""
         if not block_ids:
             return
-        device = self.cache_handles[0].runtime.device
+        runtime = self.cache_handles[0].runtime
+        device = runtime.device
+        if (pool := getattr(self, "global_hot_pool", None)) is not None:
+            blocks = async_tensor_h2d(block_ids, device, torch.int64)
+            pool.invalidate(blocks, runtime.host_cache.size(0), self.kernel_block_size)
+            return
         staging = torch.tensor(block_ids, dtype=torch.int32, pin_memory=True)
         blocks = staging.to(device, dtype=torch.int32, non_blocking=True)
         slots = (
@@ -563,6 +588,8 @@ class HiSparseConnectorWorker:
             runtime.invalidate_sorted_slots(sorted_slots, state_indices)
 
     def reset_hot_state(self) -> None:
+        if (pool := getattr(self, "global_hot_pool", None)) is not None:
+            pool.reset()
         for runtime in self.leader_runtimes:
             runtime.reset_hot_state()
 

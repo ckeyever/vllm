@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.global_lru import GlobalHotPool
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -715,6 +716,8 @@ class HiSparseRuntime:
         index_group.stats_row_bytes += row_bytes
 
         self.eager_host_mirror = config.eager_host_mirror
+        self.global_hot_pool: GlobalHotPool | None = None
+        self.global_hot_layer = -1
         self._reset_binding_state()
 
     @property

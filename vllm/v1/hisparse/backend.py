@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 class HiSparseBackend:
     supports_shared_host_pool = False
+    supports_global_hot_pool = False
     stats_dtype = torch.uint64
 
     def check_available(self) -> None:
