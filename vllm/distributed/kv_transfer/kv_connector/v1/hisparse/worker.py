@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
+from vllm.v1.hisparse.decode_metrics import DecodeTopKMetrics
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -366,6 +367,27 @@ class HiSparseConnectorWorker:
         self._metrics_calls = 0
         self._metrics_event = torch.Event()
         self._metrics_pending = False
+        self.decode_topk_metrics = None
+        if (
+            self.backend.supports_global_hot_pool
+            and self.vllm_config.observability_config.kv_cache_metrics
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and get_tensor_model_parallel_rank() == 0
+        ):
+            target_layers = [
+                (name, handle)
+                for name, handle in zip(cache_layer_names, cache_handles, strict=True)
+                if not handle.draft_layer
+            ]
+            if target_layers:
+                self.decode_topk_metrics = DecodeTopKMetrics(
+                    [name for name, _ in target_layers], max_num_reqs, device
+                )
+                for layer, (_, handle) in enumerate(target_layers):
+                    handle.runtime.decode_topk_metrics = (
+                        self.decode_topk_metrics,
+                        layer,
+                    )
         self.global_hot_pool = getattr(
             cache_handles[0].runtime, "global_hot_pool", None
         )
@@ -442,6 +464,8 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
+        if (recorder := getattr(self, "decode_topk_metrics", None)) is not None:
+            recorder.start(request_ids or ())
         self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event
@@ -621,6 +645,12 @@ class HiSparseConnectorWorker:
                 group.copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True
+        if (recorder := getattr(self, "decode_topk_metrics", None)) is not None:
+            samples = recorder.drain()
+            if samples:
+                if stats is None:
+                    stats = HiSparseKVConnectorStats()
+                stats.record_decode_topk(samples)
         return stats
 
     def _release_completed_dma_descriptors(self) -> None:
@@ -972,6 +1002,8 @@ class HiSparseConnectorWorker:
         self._in_step = False
 
     def finish_forward(self) -> None:
+        if (recorder := getattr(self, "decode_topk_metrics", None)) is not None:
+            recorder.snapshot()
         compute_stream = torch.accelerator.current_stream()
         self._forward_ready_event.record()
         self._finish_mirror_phase(self._forward_ready_event)

@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.v1.hisparse.decode_metrics import DecodeTopKSample
 from vllm.v1.metrics.buckets import histogram_buckets
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
 from vllm.v1.metrics.utils import create_metric_per_engine
@@ -36,8 +37,9 @@ class HiSparseKVConnectorStats(KVConnectorStats):
 
     def reset(self):
         # Must be serializable
-        self.data: dict[str, list[int | float]] = {
+        self.data: dict[str, list[Any]] = {
             "cache_hits": [],
+            "decode_topk": [],
             "cache_misses": [],
             "host_to_device_bytes": [],
             "host_cache_usage_perc": [],
@@ -52,6 +54,9 @@ class HiSparseKVConnectorStats(KVConnectorStats):
         self.data["cache_misses"].append(misses)
         self.data["host_to_device_bytes"].append(host_to_device_bytes)
 
+    def record_decode_topk(self, samples: list[DecodeTopKSample]) -> None:
+        self.data["decode_topk"].extend(samples)
+
     def record_host_usage(self, usage: float, pending_page_transfers: int) -> None:
         self.data["host_cache_usage_perc"].append(usage)
         self.data["pending_page_transfers"].append(pending_page_transfers)
@@ -65,7 +70,7 @@ class HiSparseKVConnectorStats(KVConnectorStats):
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 if k in _HISPARSE_LEVEL_KEYS:
                     accumulator.extend(v[-1:])
@@ -154,6 +159,28 @@ class HiSparsePromMetrics(KVConnectorPromMetrics):
             ),
         }
 
+        self._decode_topk_enabled = vllm_config.observability_config.kv_cache_metrics
+        self._decode_topk_layer: dict[tuple[int, str], list[int]] = {}
+        self._decode_topk_request: dict[tuple[int, str, str], list[int]] = {}
+        if self._decode_topk_enabled:
+            self._decode_topk_count = self._counter_cls(
+                name="vllm:hisparse_decode_topk",
+                documentation="Decode Top-K selections by layer and HBM outcome.",
+                labelnames=[*labelnames, "layer", "result"],
+            )
+            self._decode_topk_layer_rate = self._gauge_cls(
+                name="vllm:hisparse_decode_topk_layer_hit_rate",
+                documentation="HBM hit ratio for a decode layer across requests.",
+                labelnames=[*labelnames, "layer"],
+                multiprocess_mode="mostrecent",
+            )
+            self._decode_topk_request_rate = self._gauge_cls(
+                name="vllm:hisparse_decode_topk_request_layer_hit_rate",
+                documentation="HBM hit ratio for a request and decode layer.",
+                labelnames=[*labelnames, "layer", "request_id"],
+                multiprocess_mode="mostrecent",
+            )
+
         self.hisparse_histograms: dict[str, Any] = {}
         if vllm_config.observability_config.kv_cache_metrics:
             residency_buckets = histogram_buckets(
@@ -201,7 +228,41 @@ class HiSparsePromMetrics(KVConnectorPromMetrics):
                 ),
             }
 
+    def _observe_decode_topk(
+        self, samples: list[DecodeTopKSample], engine_idx: int
+    ) -> None:
+        labels = self.per_engine_labelvalues[engine_idx]
+        layer_deltas: dict[str, list[int]] = {}
+        request_deltas: dict[tuple[str, str], list[int]] = {}
+        for layer, request_id, hits, misses in samples:
+            layer_counts = layer_deltas.setdefault(layer, [0, 0])
+            request_counts = request_deltas.setdefault((layer, request_id), [0, 0])
+            for counts in (layer_counts, request_counts):
+                counts[0] += hits
+                counts[1] += misses
+        for layer, (hits, misses) in layer_deltas.items():
+            self._decode_topk_count.labels(*labels, layer, "hbm_hit").inc(hits)
+            self._decode_topk_count.labels(*labels, layer, "dram_miss").inc(misses)
+            totals = self._decode_topk_layer.setdefault((engine_idx, layer), [0, 0])
+            totals[0] += hits
+            totals[1] += misses
+            self._decode_topk_layer_rate.labels(*labels, layer).set(
+                totals[0] / sum(totals)
+            )
+        for (layer, request_id), (hits, misses) in request_deltas.items():
+            totals = self._decode_topk_request.setdefault(
+                (engine_idx, layer, request_id), [0, 0]
+            )
+            totals[0] += hits
+            totals[1] += misses
+            self._decode_topk_request_rate.labels(*labels, layer, request_id).set(
+                totals[0] / sum(totals)
+            )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
+        samples = transfer_stats_data.get("decode_topk")
+        if samples and self._decode_topk_enabled:
+            self._observe_decode_topk(samples, engine_idx)
         for name, counter in self.hisparse_counters.items():
             for value in transfer_stats_data.get(name, []):
                 counter[engine_idx].inc(value)

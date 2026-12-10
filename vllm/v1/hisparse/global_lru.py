@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 class GlobalHotPlan:
     slots: torch.Tensor
     misses: torch.Tensor
+    hits: torch.Tensor
     overflow: torch.Tensor
     next_keys: torch.Tensor
     next_lru: torch.Tensor
@@ -89,7 +90,12 @@ def plan_global_hot(
     touched = torch.where(unique & ~overflow, slots, scratch_slots)
     recency = torch.cat((old_rank, scratch)).scatter_(0, touched, scratch_slots)
     return GlobalHotPlan(
-        slots, misses, overflow, proposed_keys[:capacity], recency[:capacity].argsort()
+        slots,
+        misses,
+        hits & ~overflow,
+        overflow,
+        proposed_keys[:capacity],
+        recency[:capacity].argsort(),
     )
 
 
@@ -193,6 +199,15 @@ class GlobalHotPool:
         keys = torch.where(source >= 0, source.to(torch.int64) + layer * host_rows, -1)
         plan = plan_global_hot(keys.flatten(), self.keys, self.lru, self.protected)
         hot_slots = plan.slots.reshape_as(logical).to(torch.int32)
+        if (metrics := getattr(runtime, "decode_topk_metrics", None)) is not None:
+            recorder, layer_index = metrics
+            hot_hits = plan.hits.reshape_as(logical)
+            recorder.record(
+                layer_index,
+                request_ids,
+                (resident >= 0) | hot_hits,
+                (source >= 0) & ~hot_hits,
+            )
         runtime.cache_ops.hisparse_gather_plan(
             runtime.host_cache,
             self.cache,
@@ -219,7 +234,7 @@ class GlobalHotPool:
 def resolve_selected_rows(
     logical: torch.Tensor,
     request_ids: torch.Tensor,
-    seq_lens: torch.Tensor,
+    seq_lens: torch.Tensor | None,
     state_indices: torch.Tensor,
     source_table: torch.Tensor,
     resident_table: torch.Tensor,
@@ -227,7 +242,9 @@ def resolve_selected_rows(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Translate each selection to either a Host row or a Resident row."""
     req = request_ids.to(torch.int64)
-    req_limit = min(seq_lens.numel(), state_indices.numel(), source_table.size(0))
+    req_limit = min(state_indices.numel(), source_table.size(0))
+    if seq_lens is not None:
+        req_limit = min(req_limit, seq_lens.numel())
     valid_req = (req >= 0) & (req < req_limit)
     req = req.clamp(0, req_limit - 1)
     state = state_indices[req].to(torch.int64)
@@ -237,10 +254,11 @@ def resolve_selected_rows(
         & (state[:, None] >= 0)
         & (state[:, None] < resident_table.size(0))
         & (logical >= 0)
-        & (logical < seq_lens.index_select(0, req)[:, None])
         & (pages < source_table.size(1))
         & (pages < resident_table.size(1))
     )
+    if seq_lens is not None:
+        valid = valid & (logical < seq_lens.index_select(0, req)[:, None])
     pages = pages.clamp(0, min(source_table.size(1), resident_table.size(1)) - 1)
     offset = logical.remainder(block_size)
     host = source_table.index_select(0, req).gather(1, pages)

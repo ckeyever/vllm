@@ -156,3 +156,55 @@ def test_prom_metrics_observe_host_metrics(kv_cache_metrics: bool):
         3.0,
     ]
     assert created["vllm:hisparse_host_block_reuse_gap_seconds"].observed == [1.0, 2.0]
+
+
+def test_decode_topk_prometheus_rates_are_weighted_per_layer():
+    from functools import partial
+
+    from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.config.observability import ObservabilityConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.stats import (
+        HiSparsePromMetrics,
+    )
+
+    registry = CollectorRegistry()
+    prom = HiSparsePromMetrics(
+        VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            observability_config=ObservabilityConfig(kv_cache_metrics=True),
+        ),
+        {
+            metric: partial(metric, registry=registry)
+            for metric in (Counter, Gauge, Histogram)
+        },
+        ["model_name"],
+        {0: ["test"]},
+    )
+    stats = HiSparseKVConnectorStats()
+    stats.record_decode_topk(
+        [
+            ("layer.0", "a", 1, 1),
+            ("layer.0", "b", 8, 0),
+            ("layer.1", "a", 0, 3),
+        ]
+    )
+    later = HiSparseKVConnectorStats()
+    later.record_decode_topk([("layer.0", "a", 0, 2)])
+    prom.observe(stats.to_dict())
+    prom.observe(later.to_dict())
+
+    def read(metric: str, layer: str, **labels: str) -> float | None:
+        return registry.get_sample_value(
+            f"vllm:hisparse_decode_topk_{metric}",
+            {"model_name": "test", "layer": layer, **labels},
+        )
+
+    assert read("request_layer_hit_rate", "layer.0", request_id="a") == 0.25
+    assert read("request_layer_hit_rate", "layer.0", request_id="b") == 1
+    assert read("request_layer_hit_rate", "layer.1", request_id="a") == 0
+    assert read("layer_hit_rate", "layer.0") == 0.75
+    assert read("layer_hit_rate", "layer.1") == 0
+    assert read("total", "layer.0", result="hbm_hit") == 9
+    assert read("total", "layer.0", result="dram_miss") == 3

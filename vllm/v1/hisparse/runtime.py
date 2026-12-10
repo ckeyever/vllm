@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.decode_metrics import DecodeTopKMetrics
     from vllm.v1.hisparse.global_lru import GlobalHotPool
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -718,6 +719,7 @@ class HiSparseRuntime:
         self.eager_host_mirror = config.eager_host_mirror
         self.global_hot_pool: GlobalHotPool | None = None
         self.global_hot_layer = -1
+        self.decode_topk_metrics: tuple[DecodeTopKMetrics, int] | None = None
         self._reset_binding_state()
 
     @property
@@ -993,6 +995,15 @@ class HiSparseRuntime:
         else:
             group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
+            if self.decode_topk_metrics is not None:
+                self._record_decode_topk(
+                    resident,
+                    req_id_per_token,
+                    block_table,
+                    logical_topk_indices,
+                    block_size,
+                    num_valid_rows,
+                )
             self._resolve_residency(
                 resident=resident,
                 req_id_per_token=req_id_per_token,
@@ -1014,6 +1025,50 @@ class HiSparseRuntime:
                     runtime._layer_ready_event = torch.Event()
                 runtime._layer_ready_event.record(group.copy_stream)
                 runtime._swap_staged = True
+
+    def _record_decode_topk(
+        self,
+        resident: HiSparseCacheHandle,
+        request_rows: torch.Tensor,
+        source_table: torch.Tensor,
+        logical: torch.Tensor,
+        block_size: int,
+        num_valid_rows: torch.Tensor,
+    ) -> None:
+        from vllm.v1.hisparse.global_lru import resolve_selected_rows
+
+        assert (
+            self.request_state_indices is not None and resident.block_table is not None
+        )
+        rows = torch.arange(logical.size(0), device=logical.device)
+        logical = logical.masked_fill(rows[:, None] >= num_valid_rows, -1)
+        source, resident_rows = resolve_selected_rows(
+            logical,
+            request_rows,
+            None,
+            self.request_state_indices,
+            source_table,
+            resident.block_table,
+            block_size,
+        )
+        req = request_rows.to(torch.int64).clamp(
+            0, self.request_state_indices.numel() - 1
+        )
+        state = self.request_state_indices.index_select(0, req).to(torch.int64)
+        slots = self.index_group.device_global_indices
+        cached = slots.index_select(0, state.clamp(0, slots.size(0) - 1))
+        sorted_cached = cached.sort(dim=1).values
+        positions = torch.searchsorted(sorted_cached, source).clamp_max(
+            sorted_cached.size(1) - 1
+        )
+        hot_hits = (source >= 0) & (sorted_cached.gather(1, positions) == source)
+        hits = (resident_rows >= 0) | hot_hits
+        misses = (source >= 0) & ~hot_hits
+        # The leader resolves the same locations for every layer in its index group.
+        for runtime in (self, *self.index_group.followers):
+            if runtime.decode_topk_metrics is not None:
+                recorder, layer_index = runtime.decode_topk_metrics
+                recorder.record(layer_index, request_rows, hits, misses)
 
     def _stage_this_layer(self, shared_rows: slice) -> None:
         group = self.index_group
